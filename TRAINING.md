@@ -215,6 +215,31 @@ torchrun --nproc_per_node=1 examples/train_shapenet.py data/merged-sdf runs/tiny
 
 Stage 2 takes the same two flags.
 
+## 9. Optimal-transport in-between pairs
+
+`--ot-data` trains on *pairs* of shapes with a precomputed in-between: besides reconstructing both endpoints, the model must decode the latent blend `(1 - t) z_A + t z_B` into the pair's shape `M_t`, so interpolating two latents follows a geometric path instead of cross-fading two occupancies.
+
+- **Data.** A directory with `mid_index.npz` (`a`, `b`: endpoint indices into the endpoint dataset's items, `t`, `split`, `resid`, and `offsets` into the blob file) and `mid.bin`, a concatenation of `zlib(packbits(...))` 128³ occupancy grids of the in-betweens. `M_t` is the debiased unbalanced convolutional Wasserstein barycenter of A and B with weights `(1 - t, t)`, cut to the interpolated volume; pairs whose solve did not converge (non-finite `resid`) are skipped. Queries of `M_t` are drawn from its grid in the pool layout: `num_vol_queries` uniform cube points, then `num_near_queries` around its surface.
+- **Orientations.** With a `pairs_rot.npz` next to the index (`ra`, `rb`, `sa`, `sb`), each endpoint is first placed in the orientation its in-between was solved in, `x -> s * x @ R.T`. `--ot-rotate` then turns all three shapes of the pair by one further random rotation and rescales them together, so the model sees every orientation and the in-between stays the in-between of what it sees.
+- **Loss.** `ot_coeff` (`--ot-weight`) times the reconstruction loss of `M_t` at those queries, in either stage: stage 1 blends and decodes the trunk's embeddings directly (`decode_embed`), stage 2 the posterior samples. `--batch-size` counts shapes, and a pair item holds two of them, so a step loads `batch-size / 2` pairs; the endpoints keep their own reconstruction loss.
+
+```bash
+# Stage 1 on the pair data, randomly oriented (single GPU, effective batch 256 shapes)
+torchrun --nproc_per_node=1 examples/train_shapenet.py data/merged runs/ot-m16/stage1 \
+    --stage 1 --num-latents 16 --epochs 200 --batch-size 128 --accumulate 2 \
+    --repeat 8 --num-workers 10 --tf32 --resume $TINY_ARCH \
+    --ot-data data/otdata --ot-weight 1 --ot-rotate
+
+# Stage 2 on that trunk, same pairs
+torchrun --nproc_per_node=1 examples/train_shapenet.py data/merged runs/ot-m16/stage2_d16 \
+    --stage 2 --init-from runs/ot-m16/stage1/checkpoint_last.npz \
+    --latent-dim 16 --epochs 100 --batch-size 512 \
+    --repeat 8 --num-workers 10 --tf32 --resume --arch num_latent_layers=6 \
+    --ot-data data/otdata --ot-weight 1 --ot-rotate
+```
+
+The in-between dataset itself is built outside this repository (the barycenter solver is a separate pipeline); the format above is all the trainer needs. Torch backend only.
+
 ## How the published cod-vae-NxM models were trained
 
 The `TimSchneider42/cod-vae-<num_latents>x<latent_dim>` models on the Hugging Face Hub (see the README) were produced with the commands below.

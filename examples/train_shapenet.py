@@ -17,7 +17,7 @@ from pathlib import Path
 
 from cod_vae import CODVAEConfig, load_npz
 from cod_vae.init import adapt_params
-from cod_vae.training import ShapeNetVecSetDataset, TrainingConfig
+from cod_vae.training import OTPairDataset, ShapeNetVecSetDataset, TrainingConfig
 
 
 def _parse_arch(entries: list[str]) -> dict:
@@ -136,6 +136,21 @@ def main() -> None:
         default=0.1,
         help="distance at which the signed distance targets saturate (with --sdf-dir)",
     )
+    parser.add_argument(
+        "--ot-data",
+        type=Path,
+        help="train on pairs of the OT in-between dataset in this directory (mid.bin + "
+        "mid_index.npz): both endpoints plus the latent blend decoded to the "
+        "precomputed in-between shape (torch backend)",
+    )
+    parser.add_argument(
+        "--ot-weight", type=float, default=1.0, help="weight of the in-between loss"
+    )
+    parser.add_argument(
+        "--ot-rotate",
+        action="store_true",
+        help="one random rotation per pair, shared by A, B and the in-between",
+    )
     parser.add_argument("--seed", type=int, default=123456)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument(
@@ -201,6 +216,9 @@ def main() -> None:
             **arch,
         )
 
+    if args.ot_data is not None and args.backend != "torch":
+        parser.error("--ot-data is an option of the torch backend")
+
     train_config = TrainingConfig(
         stage=args.stage,
         epochs=args.epochs,
@@ -210,6 +228,7 @@ def main() -> None:
         distill_coeff=args.distill_weight if args.distill_dir is not None else 0.0,
         distill_temperature=args.distill_temperature,
         sdf_truncation=args.sdf_truncation if args.sdf_dir is not None else 0.0,
+        ot_coeff=args.ot_weight if args.ot_data is not None else 0.0,
     )
     dataset = ShapeNetVecSetDataset(
         args.root_dir,
@@ -220,6 +239,18 @@ def main() -> None:
         sdf_dir=args.sdf_dir,
         layout_index=args.layout_index,
     )
+    if args.ot_data is not None:
+        # The endpoints come from the plain (unaugmented) items; the pair dataset
+        # augments all three shapes of a pair together.
+        dataset.augment = False
+        dataset = OTPairDataset(
+            dataset,
+            args.ot_data,
+            pairs_per_epoch=len(dataset) // 2,
+            seed=args.seed,
+            rotate=args.ot_rotate,
+        )
+        dataset.items = dataset.shapes.items
     print(
         f"Stage {args.stage} on {len(dataset)} samples/epoch "
         f"({len(dataset.items)} shapes x repeat {args.repeat}), "

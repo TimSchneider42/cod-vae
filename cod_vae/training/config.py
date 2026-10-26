@@ -56,6 +56,11 @@ class TrainingConfig:
     distill_coeff: float = 0.0
     distill_temperature: float = 1.0
 
+    # Weight of the OT in-between reconstruction loss (OTPairDataset, either stage): the
+    # latent blend (1 - t) z_A + t z_B decodes to the pair's precomputed in-between M_t.
+    # 0 disables the term (and the pair data).
+    ot_coeff: float = 0.0
+
     # Signed distance targets (either stage): with sdf_truncation > 0 the decoder
     # output regresses the truncated signed distance instead of an occupancy logit --
     # L1 against clamp(-sdf / sdf_truncation, -1, 1) (torch.loss.sdf_loss), positive

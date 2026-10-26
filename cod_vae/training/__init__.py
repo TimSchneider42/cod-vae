@@ -11,6 +11,7 @@ from .data import (
     iterate_batches,
     random_rotation,
 )
+from .otpairs import OTPairDataset
 from .preprocess import (
     SdfGenSettings,
     build_vecset_dataset,
@@ -20,6 +21,7 @@ from .vecset import ShapeNetVecSetDataset, write_layout_index
 
 __all__ = [
     "MeshOccupancyDataset",
+    "OTPairDataset",
     "SdfGenSettings",
     "ShapeNetVecSetDataset",
     "write_layout_index",

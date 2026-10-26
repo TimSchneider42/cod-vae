@@ -59,16 +59,21 @@ class _LossModule(nn.Module):
         labels: torch.Tensor,
         teacher_logits: torch.Tensor | None = None,
         sdf: torch.Tensor | None = None,
+        mid_queries: torch.Tensor | None = None,
+        mid_labels: torch.Tensor | None = None,
+        t: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
+        # With OT pairs, the batch holds the two endpoints of each pair next to each
+        # other (A at even, B at odd indices) and t is the pair's interpolation time.
         if self.train_config.sdf_truncation > 0:
             if sdf is None:
                 raise ValueError("sdf_truncation is set, but the batch has no sdf")
             # The regression target takes the labels' place throughout.
             labels = sdf
         if self.train_config.stage == 1:
-            outputs = self._stage1(surface, queries, labels)
+            outputs = self._stage1(surface, queries, labels, mid_queries, mid_labels, t)
         else:
-            outputs = self._stage2(surface, queries, labels)
+            outputs = self._stage2(surface, queries, labels, mid_queries, mid_labels, t)
         if self.train_config.distill_coeff and teacher_logits is not None:
             cfg = self.train_config
             # Soft-target distillation: the same occupancy BCE, but against the
@@ -104,7 +109,9 @@ class _LossModule(nn.Module):
             logits, targets, self.num_vol_queries, cfg.vol_coeff, cfg.near_coeff
         )
 
-    def _stage1(self, surface, queries, labels):
+    def _stage1(
+        self, surface, queries, labels, mid_queries=None, mid_labels=None, t=None
+    ):
         cfg = self.train_config
         z = self.module.encode_embed(surface)
         planes, init_planes, uncertainty_planes = self.module.decode_embed(z)
@@ -139,9 +146,22 @@ class _LossModule(nn.Module):
             "init_loss": init_loss.detach(),
             "uncertainty_loss": uncertainty_loss.detach(),
         }
+        if mid_queries is not None:
+            # OT in-between pairs in stage 1: blend the trunk's embeddings at the pair's
+            # t and decode them directly, so encoder and decoder learn the paths together.
+            tt = t.to(z.dtype)[:, None, None]
+            z_t = (1 - tt) * z[0::2] + tt * z[1::2]
+            mid_planes = self.module.decode_embed(z_t, aux=False)[0]
+            mid_loss = self._recon_loss(
+                self.module.decode_logits(mid_planes, mid_queries), mid_labels
+            )
+            outputs["loss"] = outputs["loss"] + cfg.ot_coeff * mid_loss
+            outputs["mid_loss"] = mid_loss.detach()
         return outputs
 
-    def _stage2(self, surface, queries, labels):
+    def _stage2(
+        self, surface, queries, labels, mid_queries=None, mid_labels=None, t=None
+    ):
         cfg = self.train_config
         with torch.no_grad():
             z_enc = self.module.encode_embed(surface)
@@ -177,6 +197,19 @@ class _LossModule(nn.Module):
             "recon_loss": recon_loss.detach(),
             "kl_loss": kl_loss.detach(),
         }
+        if mid_queries is not None:
+            # OT in-between pairs (A at even, B at odd rows): the latent blend at the
+            # pair's t must decode to the precomputed in-between shape M_t.
+            tt = t.to(z.dtype)[:, None, None]
+            z_t = (1 - tt) * z[0::2] + tt * z[1::2]
+            planes = self.module.decode_embed(
+                self.module.decode_latents(z_t), aux=False
+            )[0]
+            mid_loss = self._recon_loss(
+                self.module.decode_logits(planes, mid_queries), mid_labels
+            )
+            outputs["loss"] = outputs["loss"] + cfg.ot_coeff * mid_loss
+            outputs["mid_loss"] = mid_loss.detach()
         return outputs
 
 
@@ -207,6 +240,13 @@ def train(
     what an interrupted run (job time limit, node failure) needs. Runs under torchrun
     for multi-GPU data parallelism.
     """
+    ot_pairs = getattr(dataset, "ot_pairs", False)
+    if ot_pairs and train_config.batch_size % 2:
+        raise ValueError("OT in-between pairs need an even batch size")
+    if bool(train_config.ot_coeff) != ot_pairs:
+        raise ValueError(
+            "TrainingConfig.ot_coeff needs (and is needed by) OT pair data"
+        )
     if (train_config.sdf_truncation > 0) != (
         getattr(dataset, "sdf_dir", None) is not None
     ):
@@ -293,7 +333,8 @@ def train(
     )
     loader = DataLoader(
         dataset,
-        batch_size=train_config.batch_size,
+        # batch_size counts shapes; an OT pair item holds two (plus the in-between)
+        batch_size=train_config.batch_size // (2 if ot_pairs else 1),
         sampler=sampler,
         shuffle=sampler is None,
         drop_last=True,
@@ -306,6 +347,14 @@ def train(
             sampler.set_epoch(epoch)
         for step, batch in enumerate(loader):
             batch = {key: value.to(device) for key, value in batch.items()}
+            mid = {
+                key: batch.pop(key)
+                for key in ("mid_queries", "mid_labels", "t")
+                if key in batch
+            }
+            if mid:
+                # (B, 2, ...) endpoint pairs -> (2B, ...), A and B side by side
+                batch = {key: value.flatten(0, 1) for key, value in batch.items()}
             updating = (step + 1) % train_config.accumulate_grad_batches == 0
             # Gradients of the micro-batches in between are only accumulated locally;
             # all-reducing them too would move the same 750 MB twice per update for a
@@ -322,6 +371,7 @@ def train(
                     batch["labels"],
                     teacher_logits=batch.get("teacher_logits"),
                     sdf=batch.get("sdf"),
+                    **mid,
                 )
                 loss = outputs["loss"] / train_config.accumulate_grad_batches
                 loss.backward()
